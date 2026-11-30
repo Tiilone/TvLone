@@ -179,6 +179,18 @@ export function posterContent(facts, { imdbRating, rank, quality, notes, saga, s
       if (facts.fondSaga) { image = facts.fondSaga; fondSaga = true; } else fondUni = true;
     }
   }
+  // Paysage sans aucune image de fond (ni chez TMDB, ni dans sa bande-annonce : api/affiche.js, lib/fondVideo.js) :
+  // l'affiche portrait, floutée en fond et nette contre le bord droit, plutôt qu'aucune affiche maison.
+  let fondAffiche = false;
+  if (!image && !fondUni && paysage && (facts.textlessPoster || facts.poster)) {
+    image = facts.textlessPoster || facts.poster; fondAffiche = true;
+    if (!logo && r.titre.on) logo = logoDe(facts, r.titre.langue);
+    const police = r.titre.on && !logo && facts.titre ? policePour(facts.titre, r.texte.police || "inter") : null;
+    if (police) { titreTexte = facts.titre.normalize("NFC"); titreInter = police !== (r.texte.police || "inter"); }
+    full = !!(r.titre.on && (logo || titreTexte));
+    // L'affiche officielle porte déjà son titre : rien d'écrit par-dessus.
+    if (image === facts.poster && image !== facts.textlessPoster) { logo = null; titreTexte = null; }
+  }
   if (!image && !fondUni) return null;
   // Pas sorti = pas encore chez soi en VF, comme les rangées de l'addon (au cinéma compris).
   // Les sources lues avec la qualité (VF ou pas) décident pour un titre récent ; sinon, les dates.
@@ -256,6 +268,12 @@ export function posterContent(facts, { imdbRating, rank, quality, notes, saga, s
   // dessous : la personne la trouvait inutile. Pas pour un film français ni sur une plateforme qui le double.
   if (r.statut.on && nouveauEnVff(facts, quality, today)) { libelle = "NOUVEAU EN VFF"; libelle2 = null; }
   else if (r.statut.on && vffEnAvance(facts, quality, today)) { libelle = "VFF EN AVANCE"; libelle2 = null; }
+  // Regardable, mais seulement avec des sous-titres incrustés dans l'image, impossibles à enlever (quality.incruste) :
+  // dit sous le statut, ou seul (La Gradiva, le 27 novembre 2026).
+  if (r.statut.on && sorti && quality && quality.incruste) {
+    if (!libelle) libelle = "SOUS-TITRES INCRUSTÉS";
+    else if (!libelle2) libelle2 = "SOUS-TITRES INCRUSTÉS";
+  }
   let place = r.tendance.on && rank >= 1 && rank <= 20 ? rank : null;
   // Bandeau en coin : il porte le statut ou le N° de tendance, qui ne sont alors plus écrits en haut.
   let bandeau = null;
@@ -349,6 +367,7 @@ export function posterContent(facts, { imdbRating, rank, quality, notes, saga, s
   if (plateforme && r.plateforme.place === "coin") content.coin = plateforme;
   if (!paysage && full && image && image === facts.textlessBackdrop && source !== "officielle") content.fondLarge = true;
   if (fondUni) content.fondUni = true;
+  if (fondAffiche) content.fondAffiche = true;
   if (fondSaga && !paysage) content.fondLarge = true;
   return content;
 }

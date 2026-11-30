@@ -54,6 +54,15 @@ const VOSTFR = /\b(VOSTFR|SUBFRENCH)\b/i;
 // mot après l'année dans le nom du fichier (pas avant : le film « Cam » de 2018 en sortie WEB reste un vrai flux).
 const SALLE_NOM = /\b(CAM|TeleSync|TeleCine)\b/i;
 const SALLE_FICHIER = /\b(19|20)\d{2}\b.*\b(HD-?CAM|CAM-?RIP|CAM|HD-?TS|TELESYNC|TS|HD-?TC|TELECINE|TC)\b/i;
+// Sous-titres incrustés dans l'image, impossibles à enlever (« HC », « HARDSUB ») : souvent la sortie d'une plateforme
+// étrangère (La Gradiva, film français, le 27 novembre 2026 : « La.Gradiva.2026.1080p.HC.WEB-DL »).
+const INCRUSTE = /\b(HC|HARD[ ._-]?SUBS?|HARD[ ._-]?SUBBED|HARDCODED|HC[ ._-]?SUBS?)\b/i;
+export const sousTitresIncrustes = (t) => INCRUSTE.test(t);
+const incrustees = (tous) => {
+  const fr = tous.filter((t) => /🇫🇷/u.test(t) || enVf(t));
+  const base = fr.length ? fr : tous;
+  return base.length > 0 && base.every(sousTitresIncrustes);
+};
 export const filmeEnSalle = (s) => SALLE_NOM.test(s.name || "") || SALLE_FICHIER.test(`${s.title || ""} ${s.description || ""}`);
 
 /** La meilleure langue des flux pour un Français : "multi", "vf", "vostfr", "vo", ou null sans aucun flux. */
@@ -90,7 +99,22 @@ export function parseQuality(streams) {
   const vf = tous.some(enVf);
   return { uhd: uhd.length > 0, extra, fhd: tous.some((t) => FHD.test(t)), hdr10p: uhd.some((t) => HDR10P.test(t)), atmos: tous.some((t) => ATMOS.test(t)),
     vf, sources: tous.length, langue: langueDe(tous), ...(vff ? { vff: true, vfq: qualiteCourte(tous.filter(enVf)) } : {}),
-    ...(!vff && tous.some((t) => VFQ.test(t)) ? { vfqDoute: true } : {}) };
+    ...(!vff && tous.some((t) => VFQ.test(t)) ? { vfqDoute: true } : {}),
+    // les sources en français (drapeau 🇫🇷 ou VF dans le nom ; sinon toutes) ont toutes des sous-titres incrustés : à dire
+    // (affiche, fiche). La Gradiva : les fichiers français « HC », les autres en russe.
+    ...(incrustees(tous) ? { incruste: true } : {}) };
+}
+
+/**
+ * Film en français : sa VO est la VF. Une vraie sortie dans les sources (les copies filmées en salle sont déjà écartées)
+ * le rend regardable, même sans « FRENCH » dans les noms (La Gradiva, le 27 novembre 2026 : « La Gradiva 2026 1080p HC
+ * WEB-DL », sortie d'une plateforme étrangère, sous-titres incrustés ; disait « Dispo vers le 21 févr. »). Ni VFQ ni
+ * date de VFF à attendre. La même règle que l'addon (worker/index.js, vfDuFrancais).
+ */
+export function vfDuFrancais(q) {
+  if (!q || !(q.sources > 0)) return q;
+  const { vfqPossible, vffImpossible, vffLe, vffVers, quebec, vfqDoute, ...reste } = q;
+  return { ...reste, vf: true, langue: q.langue === "multi" ? "multi" : "vf" };
 }
 
 /**
@@ -104,7 +128,9 @@ export function vffPossible(releases, langue, today) {
   if (langue === "fr") return true;
   const dates = (types, pays) => (releases || []).filter((r) => r.iso_3166_1 === pays).flatMap((r) => r.release_dates || [])
     .filter((r) => types.includes(r.type)).map((r) => (r.release_date || "").slice(0, 10)).filter(Boolean).sort();
-  const frNumerique = dates([4, 5, 6], "FR")[0];
+  // Numérique seulement (type 4) : un DVD/Blu-ray (5) ou un passage télé (6) en France ne met pas la VFF dans les
+  // fichiers du store américain (Runner : physique en France le 17 nov., que du MULTi.LAT ensuite, marqué dispo à tort).
+  const frNumerique = dates([4], "FR")[0];
   if (frNumerique && frNumerique <= today) return true;
   // Sortie en salle en France avant le fichier américain : ne suffit plus (2026-11-06). Le fichier du store américain
   // porte souvent la VFQ même quand une VFF existe pour les salles (Primetime, Your Mother Your Mother Your Mother : en
@@ -119,7 +145,7 @@ export function vffPossible(releases, langue, today) {
 /** La prochaine sortie numérique en France, annoncée (AAAA-MM-JJ) : la VFF arrive avec elle. Sinon null. */
 export function prochaineVff(releases, today) {
   return (releases || []).filter((r) => r.iso_3166_1 === "FR").flatMap((r) => r.release_dates || [])
-    .filter((r) => [4, 5, 6].includes(r.type)).map((r) => (r.release_date || "").slice(0, 10)).filter((d) => d > today).sort()[0] || null;
+    .filter((r) => [4].includes(r.type)).map((r) => (r.release_date || "").slice(0, 10)).filter((d) => d > today).sort()[0] || null;
 }
 
 /**
@@ -228,7 +254,7 @@ async function lireRelais(relais, video, fetchImpl, cle, sf = false) {
         vf: typeof d.vf === "boolean" ? d.vf : null, sources: Number.isInteger(d.sources) ? d.sources : null, langue: LANGUES.includes(d.langue) ? d.langue : null,
         ...(d.vff === true && d.vfq && typeof d.vfq === "object" ? { vff: true, vfq: d.vfq } : {}), ...(d.quebec === true ? { quebec: true } : {}),
         ...(d.vfqPossible === true ? { vfqPossible: true } : {}), ...(d.vffImpossible === true ? { vffImpossible: true } : {}),
-        ...(/^\d{4}-\d{2}-\d{2}$/.test(d.vffLe || "") ? { vffLe: d.vffLe } : {}) }
+        ...(/^\d{4}-\d{2}-\d{2}$/.test(d.vffLe || "") ? { vffLe: d.vffLe } : {}), ...(d.incruste === true ? { incruste: true } : {}) }
       : null;
   } catch { return null; }
 }
@@ -311,7 +337,9 @@ export const qualiteDeQ = (q) => (q && typeof q === "object"
  * coûte qu'une requête à l'addon, qui le relit dans sa mémoire commune sans appeler le débrideur.
  */
 let avisMemo = new Map();
-const AVIS_MEMO_MS = 3 * 3600000, AVIS_MEMO_NON_MS = 3600000;
+// Pas d'avis du tout (plafond du jour, addon muet) : redemandé une demi-heure plus tard, pas trois heures (Raison et
+// Sentiments, le 27 novembre 2026 : avis de Lumio arrivé par les rangées, affiche restée « Au cinéma »).
+const AVIS_MEMO_MS = 3 * 3600000, AVIS_MEMO_NON_MS = 3600000, AVIS_MEMO_RIEN_MS = 1800000;
 /** Oublie l'avis gardé d'un titre (« movie/tt… ») : redemandé à l'addon au prochain dessin (une VFF trouvée en journée). */
 export const oublierAvisDuJour = (video) => avisMemo.delete(video);
 
@@ -327,7 +355,10 @@ export function avisDuJour(addon, video, cle, fetchImpl = fetch) {
     } catch { return null; }
   })();
   const memo = { promesse, until: Date.now() + AVIS_MEMO_MS };
-  promesse.then((d) => { if (d && d.vf === false) memo.until = Math.min(memo.until, Date.now() + AVIS_MEMO_NON_MS); });
+  promesse.then((d) => {
+    if (!d) memo.until = Math.min(memo.until, Date.now() + AVIS_MEMO_RIEN_MS);
+    else if (d.vf === false) memo.until = Math.min(memo.until, Date.now() + AVIS_MEMO_NON_MS);
+  });
   avisMemo.delete(video);
   avisMemo.set(video, memo);
   while (avisMemo.size > MAX_MEMO) avisMemo.delete(avisMemo.keys().next().value);

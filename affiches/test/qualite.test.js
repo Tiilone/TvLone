@@ -267,6 +267,7 @@ test("vff_possible_d_apres_les_dates", () => {
   assert.equal(vffPossible(AU_29_OCT.coyote, "en", jour), true, "sortie numérique en France");
   assert.equal(vffPossible(AU_29_OCT.coyote, "en", "2026-10-21"), false, "pas encore");
   assert.equal(vffPossible([], "fr", jour), true, "film français");
+  assert.equal(vffPossible([sortie("US", ["2026-10-13", 4]), sortie("FR", ["2026-10-17", 5])], "en", jour), false, "DVD en France : pas une VFF (Runner)");
 });
 
 // Une VFQ en vue sans VFF sûre : l'affiche coupée en deux (vfqPossible), sans avis de Lumio (quebec), que les dates
@@ -355,4 +356,21 @@ test("french_seul_n_est_pas_une_vff", () => {
   assert.equal(vff(["Pressure.2026.MULTi.FRENCH.2160p.HDR.DV.WEB-DL.H265-Slay3R.mkv"]), false);
   assert.equal(vff(["Mutiny.2026.MULTi.VFF.2160p.WEB-DL.DDP5.1.HDR.AV1-WHY7726.mkv"]), true);
   assert.equal(vff(["Heart of the Beast MULTI TRUEFRENCH WEBRIP 1080p 2026"]), true);
+});
+
+// Sous-titres incrustés (« HC », « HARDSUB ») : les sources en français (drapeau ou VF dans le nom ; sinon toutes) les ont
+// toutes ; une seule propre suffit à ne rien dire. Les sources russes de La Gradiva ne comptent pas.
+test("sous_titres_incrustes", async () => {
+  const { parseQuality, vfDuFrancais } = await import("../lib/qualite.js");
+  const flux = (...t) => t.map((title) => ({ name: "Torrentio\n1080p", title }));
+  const gradiva = flux("La Gradiva 2026 1080p HC WEB-DL AAC2 0 H 264-SPWEB\n🇫🇷", "La.Gradiva.2026.P.WEB-DL.1080p",
+    "La Gradiva 2026 1080p HC WEB-DL AAC2 0 H 264-SPWEB\n🇬🇧 / 🇫🇷", "Градива / La Gradiva [2026 WEB-DLRip-AVC] MVO + Original Fra\n🇬🇧 / 🇷🇺");
+  assert.equal(parseQuality(gradiva).incruste, true);
+  assert.equal(parseQuality(flux("Film.2026.FRENCH.1080p.WEB", "Film.2026.HC.1080p\n🇫🇷")).incruste, undefined);
+  assert.equal(parseQuality(flux("Film.2026.HARDSUB.720p")).incruste, true);
+  assert.equal(parseQuality(flux("Schindler.HCJ.1080p")).incruste, undefined);
+  // un film en français : ses sources le rendent regardable, la mention reste
+  const fr = vfDuFrancais(parseQuality(gradiva));
+  assert.deepEqual([fr.vf, fr.langue, fr.incruste], [true, "vf", true]);
+  assert.equal(vfDuFrancais({ vf: false, sources: 0 }).vf, false);
 });

@@ -72,12 +72,12 @@ import { sha256 } from "./outils-serveur.js";
 import { programmationPublique } from "./soiree.js";
 import { galerieRoute } from "./galerie.js";
 import { secondesAvantBascule, jourTendances, routeTendances, prendrePhotos } from "./tendances.js";
-import { TOPS, topCatalogs, prendreTops, listeDuTop } from "./top-plateformes.js";
+import { TOPS, topCatalogs, prendreTops, listeDuTop, listesPubliees } from "./top-plateformes.js";
 import { routeCpu } from "./cpu.js";
 import { routeReserve, nettoyerReserve } from "./reserve.js";
 import { looksDescriptive, aiTitles, aiMiss, resolveTitles, aiRecap, aiProfile, aiProfiles, aiRenewal, aiEnv, AI_WAIT_MS } from "./ai.js";
 
-const VERSION = "5.65.6";
+const VERSION = "5.66.1";
 // Format des réponses gardées dans le cache Cloudflare (pages de rangées, fiches) : à augmenter seulement quand
 // ce qu'elles contiennent change (champ ajouté, règle d'affichage…). Avec VERSION dans les clés, chaque mise à jour
 // vidait tous les caches d'un coup : pic d'appels TMDB et Gemini. Les réponses de Gemini ont leurs propres clés (ai.js).
@@ -708,7 +708,7 @@ const VOD_FR_MOIS = 4;
  * plus visible). Jamais sorti en France (Crawlers, El despertar) : rien, pas de date inventée. { date, vers } ou null.
  */
 export function vffApresVo(releases, today) {
-  const numerique = releaseDates(releases, [4, 5, 6], ["FR"]).find((d) => d > today);
+  const numerique = releaseDates(releases, [4], ["FR"]).find((d) => d > today);
   if (numerique) return { date: numerique, vers: false };
   const salle = releaseDates(releases, [2, 3], ["FR"])[0];
   if (!salle) return null;
@@ -762,11 +762,25 @@ function abonnementVf(wp, originalLanguage, kw) {
  * Les sources lues, en VF si le film est en abonnement sur une plateforme qui le double (abonnementVf) : la VFF, sans
  * doute VFQ (My Best Friend sur Netflix, « VFQ possible » le 4 novembre 2026 d'après une réponse gardée).
  */
-const avecAbonnement = (lu, abonnement) => {
+const avecAbonnement = (lu, abonnement, langue = null) => {
+  if (langue === "fr") lu = vfDuFrancais(lu);
   if (!lu || !abonnement) return lu;
   const { vfqPossible, vffImpossible, vffLe, vffVers, quebec, ...reste } = lu;
   return { ...reste, vf: true };
 };
+
+/**
+ * Film en français : sa VO est la VF. Une vraie sortie chez Torrentio (tor : son nombre de sources, les copies filmées
+ * en salle déjà écartées) le rend regardable, même sans « FRENCH » dans les noms (La Gradiva, le 27 novembre 2026 : « La
+ * Gradiva 2026 1080p HC WEB-DL », sortie d'une plateforme étrangère ; la fiche disait « Dispo vers le 21 févr. »). Ni
+ * VFQ ni date de VFF à attendre. Pas d'après le seul avis de Lumio : son « aucun résultat » compte une source. La même
+ * règle que les affiches (affiches/lib/qualite.js).
+ */
+function vfDuFrancais(lu) {
+  if (!lu || !(lu.tor > 0)) return lu;
+  const { vfqPossible, vffImpossible, vffLe, vffVers, quebec, ...reste } = lu;
+  return { ...reste, vf: true };
+}
 
 /**
  * Les sources lues n'ont pas la VF : des sources en VO seulement, ou aucune source (rien de publié, pas de VF non
@@ -829,7 +843,7 @@ const avisPhotoUtile = (lu) => !(lu && (lu.vff || lu.quebec));
  */
 function avecAvis(lu, a) {
   if (a.vff) {
-    const { vfqPossible, vffImpossible, vffLe, vffVers, quebec, ...reste } = lu || {};
+    const { vfqPossible, vffImpossible, vffLe, vffVers, quebec, incruste, ...reste } = lu || {};
     return { ...reste, vf: true, vff: true, sources: Math.max(1, a.sources || 0), ...(a.vffDepuis ? { vffDepuis: a.vffDepuis } : {}), ...(a.vffVu ? { vffVu: a.vffVu } : {}) };
   }
   if (lu && lu.quebec) return lu;
@@ -858,6 +872,8 @@ async function sourcesVf(env, imdbs, lire = lireVf) {
   const ids = [...new Set((imdbs || []).filter((x) => /^tt\d{1,10}$/.test(x || "")))].slice(0, 40);
   if (!ids.length) return new Map();
   const lus = await lire(env, ids.map((i) => "movie/" + i));
+  // tor : les sources de Torrentio elles-mêmes, gardées sous les avis (un « aucun résultat » de Lumio en compte une)
+  if (lire === lireVf) for (const [k, x] of lus) if (x && x.sources > 0) lus.set(k, { ...x, tor: x.sources });
   const vus = await avecAvisPhoto(env, "movie", new Map(ids.map((i) => [i, lus.get("movie/" + i)]).filter(([, x]) => x)), lire);
   return lire === lireVf ? avecAvisDuJour(env, vus, ids.map((i) => [i, "movie/" + i])) : vus;
 }
@@ -1057,6 +1073,7 @@ async function lireVfLumio(env, cles) {
 const AVIS_FORMAT = 4;
 /** L'avis sans son format (l), gardé seulement dans la mémoire. */
 const sansFormat = ({ l, ...a }) => a;
+const AVIS_VF_SECOURS_MS = 365 * 86400000;   // un avis « VF », en secours quand on ne peut pas le relire (avisDuJour)
 const AVIS_OUI_MS = 7 * 86400000, AVIS_NON_MS = 3 * 3600000, AVIS_NON_VIEUX_MS = 86400000, AVIS_NON_RECENT_MS = 7 * 86400000;
 // /5/ : vidée le 2026-11-04 avec la lecture des drapeaux et de l'année des fichiers de Lumio (The Mongoose, The Isolate
 // Thief : VF à tort) ; la mémoire commune reste.
@@ -1091,8 +1108,54 @@ async function lireAvisGardes(env, cles) {
   return lus;
 }
 
+/**
+ * Le jour d'arrivée de la VFF (vffVu, vffDepuis), le même pour tous les centres de données : chacun gardait le sien
+ * dans sa copie (7 jours), et l'Agenda d'AppTV montrait Street Fighter au 28 novembre sur le PC, au 29 sur l'iPad
+ * (le 29 novembre 2026). La table vff_jours garde le plus ancien jour vu, où qu'il ait été vu. avisVff : [[clé, avis]]
+ * avec vff ; leurs dates sont remplacées sur place par les dates communes. Rend les clés dont une date a changé.
+ */
+let joursPrets = null;
+const preparerJours = (env) => (joursPrets = joursPrets || env.LIENS.prepare("CREATE TABLE IF NOT EXISTS vff_jours (cle TEXT PRIMARY KEY, vu TEXT, depuis TEXT)").run()
+  .catch((e) => { joursPrets = null; throw e; }));
+const plusTot = (a, b) => (a && b ? (a < b ? a : b) : a || b || null);
+export async function joursVffCommuns(env, avisVff) {
+  const changes = new Set();
+  if (!env.LIENS || !avisVff.length) return changes;
+  try {
+    await preparerJours(env);
+    const cles = avisVff.map(([cle]) => cle);
+    const { results } = await env.LIENS.prepare(`SELECT cle, vu, depuis FROM vff_jours WHERE cle IN (${cles.map((_, i) => `?${i + 1}`).join(", ")})`)
+      .bind(...cles).all();
+    const base = new Map((results || []).map((r) => [r.cle, r]));
+    const ecrire = [];
+    for (const [cle, a] of avisVff) {
+      const r = base.get(cle) || {};
+      const vu = plusTot(r.vu, a.vffVu), depuis = plusTot(r.depuis, a.vffDepuis);
+      // la base n'a pas encore ce jour-là (ou un plus tardif) : on l'y met
+      if (vu !== (r.vu || null) || depuis !== (r.depuis || null)) ecrire.push(env.LIENS.prepare(
+        "INSERT INTO vff_jours (cle, vu, depuis) VALUES (?1, ?2, ?3) ON CONFLICT(cle) DO UPDATE SET vu = ?2, depuis = ?3").bind(cle, vu, depuis));
+      if (vu !== (a.vffVu || null) || depuis !== (a.vffDepuis || null)) {
+        changes.add(cle);
+        if (vu) a.vffVu = vu; else delete a.vffVu;
+        if (depuis) a.vffDepuis = depuis; else delete a.vffDepuis;
+      }
+    }
+    if (ecrire.length) await env.LIENS.batch(ecrire);
+  } catch (e) { console.warn(`jours de la VFF : ${e && e.message}`); }
+  return changes;
+}
+
 /** Garde les avis neufs ([[clé, { avis, t, depuis }]]) ici et dans la mémoire commune. */
 async function garderAvis(env, neufs) {
+  await joursVffCommuns(env, neufs.filter(([, d]) => d.avis.vff).map(([cle, d]) => [cle, d.avis]));
+  // une VFF perdue : son jour d'arrivée repart de zéro quand elle revient
+  const perdues = neufs.filter(([, d]) => !d.avis.vff).map(([cle]) => cle);
+  if (env.LIENS && perdues.length) {
+    try {
+      await preparerJours(env);
+      await env.LIENS.batch(perdues.map((cle) => env.LIENS.prepare("DELETE FROM vff_jours WHERE cle = ?1").bind(cle)));
+    } catch (e) { console.warn(`jours de la VFF : ${e && e.message}`); }
+  }
   for (const [cle, d] of neufs) await garderAvisIci(cle, d);
   if (!env.LIENS || !neufs.length) return;
   try {
@@ -1131,15 +1194,40 @@ async function avisDuJour(env, cles, origine = "affiches", opts = {}) {
     if (bon(d)) { avis.set(cle, sansFormat(d.avis)); await garderAvisIci(cle, d); }
   }
   for (const [cle, d] of aVerifier) if (!avis.has(cle)) avis.set(cle, sansFormat(d.avis));
-  const aLire = manque.filter((c) => !avis.has(c)).slice(0, SF_MAX);
+  // Une VFF vue ces 3 derniers jours, prise dans la copie d'ici : son jour d'arrivée est celui de la table commune
+  // (un autre centre de données a pu la voir un jour plus tôt). Plus tard, la copie l'a déjà pris.
+  const recentes = cles.map((cle, i) => [cle, enCache[i]])
+    .filter(([cle, d]) => avis.has(cle) && d && d.avis && d.avis.vff && d.avis.vffVu >= addDays(parisToday(), -3));
+  for (const cle of await joursVffCommuns(env, recentes.map(([cle, d]) => [cle, d.avis]))) {
+    const d = recentes.find(([c]) => c === cle)[1];
+    avis.set(cle, sansFormat(d.avis));
+    await garderAvisIci(cle, d);
+  }
+  // Un titre déjà vu sans VF passe avant les titres jamais lus (le plus ancien d'abord), avec sa part du plafond du jour :
+  // un film peut sortir en VF plus tôt que prévu (The Social Reckoning, le 24 novembre 2026 : avis « non » du 20, jamais
+  // relu, les rangées prenaient tout le plafond chaque jour).
+  const dejaNon = (c) => { const v = vieux.get(c); return !!(v && v.avis && v.avis.vf === false); };
+  const aRelire = manque.filter((c) => !avis.has(c) && dejaNon(c)).sort((a, b) => (vieux.get(a).t || 0) - (vieux.get(b).t || 0));
+  const jamaisLus = manque.filter((c) => !avis.has(c) && !dejaNon(c));
+  const aLire = [...aRelire, ...jamaisLus].slice(0, SF_MAX);
+  // La part gardée ne vaut que pour les rangées, fiches et affiches : ni la photo du jour (sa propre part), ni la tournée
+  // de nuit (son propre plafond, et elle relit des avis « VF »).
+  const garde = origine === "photo" || opts.relire ? 0 : GARDE_RELECTURES;
+  const prise = async (source, liste) => {
+    const rel = liste.filter(dejaNon), neufsLus = liste.filter((c) => !dejaNon(c));
+    const a = await reserver(env, source, rel.length, origine);
+    const b = await reserver(env, source, neufsLus.length, origine, garde);
+    return [...rel.slice(0, a), ...neufsLus.slice(0, b)];
+  };
   // Lumio d'abord, dans son plafond ; StreamFusion pour le reste, dans le sien. SF_MAX appels au plus en tout (la
   // limite de 50 appels sortants par requête).
   const lus = new Map();
-  const nLumio = env.LUMIO_URL ? await reserver(env, opts.budget || "lumio", aLire.length, origine) : 0;
-  if (nLumio) (await lireVfLumio(env, aLire.slice(0, nLumio))).forEach((v, k) => lus.set(k, v));
-  const reste = opts.relire ? [] : aLire.filter((c) => !lus.has(c)).slice(0, Math.max(0, SF_MAX - nLumio));
-  const nSf = reste.length && env.STREAMFUSION_URL ? await reserver(env, "sf", reste.length, origine) : 0;
-  if (nSf) (await lireVfStreamFusion(env, reste.slice(0, nSf))).forEach((v, k) => lus.set(k, v));
+  const choisisLumio = env.LUMIO_URL ? await prise(opts.budget || "lumio", aLire) : [];
+  if (choisisLumio.length) (await lireVfLumio(env, choisisLumio)).forEach((v, k) => lus.set(k, v));
+  const reste = opts.relire ? [] : aLire.filter((c) => !lus.has(c)).slice(0, Math.max(0, SF_MAX - choisisLumio.length));
+  const choisisSf = reste.length && env.STREAMFUSION_URL ? await prise("sf", reste) : [];
+  if (choisisSf.length) (await lireVfStreamFusion(env, choisisSf)).forEach((v, k) => lus.set(k, v));
+  const nSf = choisisSf.length;
   // « Vu sans VF depuis » : gardé d'un avis à l'autre tant que la VF n'est pas là.
   const neufs = [...lus].map(([cle, a]) => {
     const v = vieux.get(cle);
@@ -1154,12 +1242,16 @@ async function avisDuJour(env, cles, origine = "affiches", opts = {}) {
     const vffVu = !a.vff ? null : (avant && avant.vff && avant.vffVu) || vffDepuis || parisToday();
     return [cle, { avis: { ...a, l: AVIS_FORMAT, ...(vffDepuis ? { vffDepuis } : {}), ...(vffVu ? { vffVu } : {}) }, t: now, depuis: a.vf ? null : (v && v.avis && v.avis.vf === false && v.depuis) || now }];
   });
-  for (const [cle, d] of neufs) avis.set(cle, sansFormat(d.avis));
   await garderAvis(env, neufs);
+  for (const [cle, d] of neufs) avis.set(cle, sansFormat(d.avis));
   // Pas relu (plafond, panne) : un avis « VF » d'un ancien format, encore dans ses 7 jours, plutôt que rien ; sans sa
   // VFF, prouvée par une règle plus lâche (L'Odyssée : un seul fichier d'une petite équipe) : le doute plutôt que l'erreur.
+  // Un avis « VF » au format du jour (VFF prouvée ou non) : gardé bien au-delà (AVIS_VF_SECOURS_MS), une VF publiée ne
+  // disparaît pas, et Torrentio en sait moins que Lumio (I Want Your Sex, le 27 novembre 2026 : avis VFF périmé, plafond
+  // pris à minuit, retombée sur Torrentio, « Dispo vers le 29 nov. » sur la fiche et au 29 dans l'Agenda d'AppTV).
   for (const [cle, d] of vieux) {
-    if (avis.has(cle) || !d || !d.avis || d.avis.vf !== true || !(d.t > 0) || now - d.t >= AVIS_OUI_MS) continue;
+    if (avis.has(cle) || !d || !d.avis || d.avis.vf !== true || !(d.t > 0)) continue;
+    if (now - d.t >= (d.avis.l === AVIS_FORMAT ? AVIS_VF_SECOURS_MS : AVIS_OUI_MS)) continue;
     const { vff, vffDepuis, vffVu, ...sans } = sansFormat(d.avis);
     avis.set(cle, d.avis.l === AVIS_FORMAT ? sansFormat(d.avis) : sans);
   }
@@ -1264,12 +1356,18 @@ const PLAFONDS = { sf: ["SF_PLAFOND", 300, "", 0.4], lumio: ["LUMIO_PLAFOND", 50
   vfq: ["VFQ_PLAFOND", 40, "vfq:", 0] };
 const plafondsAtteints = new Set();
 const plafondCache = (cle) => new Request(`https://avis.cache/plafond/${cle}`);
+const GARDE_RELECTURES = 0.25;   // part de chaque plafond du jour gardée aux titres déjà vus sans VF (avisDuJour)
+const GARDE_JUSQUA = 20;          // jusqu'à 20 h à Paris ; ensuite, tout le reste du jour à qui le demande
+const reserveRelecturesTenue = () => Number(HEURE_PARIS.format(new Date(Date.now()))) < GARDE_JUSQUA;
 let budgetPret = null;
-async function reserver(env, source, n, origine = "affiches") {
+async function reserver(env, source, n, origine = "affiches", garde = 0) {
   if (!env.LIENS || !(n > 0)) return 0;
   const [variable, defaut, prefixe, partPhoto] = PLAFONDS[source];
   const total = Number(env[variable]) > 0 ? Number(env[variable]) : defaut;
-  const plafond = origine === "photo" || !reservePhotoTenue() ? total : total - Math.floor(total * partPhoto);
+  const base = origine === "photo" || !reservePhotoTenue() ? total : total - Math.floor(total * partPhoto);
+  // garde : la part laissée aux relectures (titres vus sans VF), que les titres jamais lus ne peuvent pas prendre ; prise
+  // sur ce qui reste après la photo, et rendue le soir (GARDE_JUSQUA) pour ne rien perdre de la journée.
+  const plafond = garde && reserveRelecturesTenue() ? base - Math.floor(base * garde) : base;
   const jour = prefixe + parisToday(), atteint = `${jour}/${plafond}`;
   if (plafondsAtteints.has(atteint)) return 0;
   if (await caches.default.match(plafondCache(atteint)).catch(() => null)) { plafondsAtteints.add(atteint); return 0; }
@@ -1439,6 +1537,14 @@ function filmRecent(releases, today) {
  * une plateforme en France sans savoir si c'est en VF (sources pas lues) }. vod = estimationDe (voir dispoChezSoi).
  */
 function releaseNote(releases, langue, today, etat = {}, vod = null) {
+  const note = noteDeSortie(releases, langue, today, etat, vod);
+  // Regardable seulement avec des sous-titres incrustés dans l'image (etat.incruste : toutes les sources en français
+  // « HC », « HARDSUB ») : la fiche le précise (La Gradiva, le 27 novembre 2026).
+  if (!etat.incruste || (note && !/^(Déjà dispo|Dispo depuis|Dispo en VFF)/.test(note))) return note;
+  return note ? `${note} · ${INCRUSTE_NOTE}` : INCRUSTE_NOTE[0].toUpperCase() + INCRUSTE_NOTE.slice(1);
+}
+const INCRUSTE_NOTE = "sous-titres incrustés, impossibles à enlever";
+function noteDeSortie(releases, langue, today, etat = {}, vod = null) {
   // Le doute : VFF ou VFQ (affiches/lib/qualite.js, avecDatesVff), et la sortie française annoncée, avec laquelle la VFF arrive.
   // vffVers : une estimation (salle en France + 4 mois), pas une date annoncée.
   if (etat.vfq) return etat.vffLe ? `VFQ possible · VFF ${etat.vffVers ? "vers le" : "le"} ${shortDate(etat.vffLe)}` : "VFQ possible";
@@ -1532,7 +1638,7 @@ async function toMetas(env, ctx, results, kind, opts, today) {
   const cnc = kind === "movie" && opts.cfg && opts.cfg.f ? await agesCnc() : null;
   return results.map((it, i) => {
     const recent = kind === "movie" && filmRecent(infos[i].releases, today);
-    const lu = recent ? avecAbonnement(sources.get(ids[i]), infos[i].abonnementVf) : null;
+    const lu = recent ? avecAbonnement(sources.get(ids[i]), infos[i].abonnementVf, it.original_language) : null;
     // En VF chez soi aujourd'hui : la date américaine passée, ou les sources (voir enVfChezSoi), comme les affiches.
     const chezSoi = kind === "movie" ? dispoChezSoi(infos[i].releases, it.original_language, infos[i].vod, infos[i].abonnementVf) : { date: "", vers: false };
     const vf = kind === "movie" && enVfChezSoi(infos[i].releases, it.original_language, today, lu, infos[i].plateformeFr, infos[i].vod);
@@ -1547,7 +1653,7 @@ async function toMetas(env, ctx, results, kind, opts, today) {
       : sansVfConnus.has(ids[i]) ? "Sans VF"
       : opts.upcoming ? avecDispoChezSoi(cinemaNote(infos[i].releases, opts.region, date, today), chezSoi, today)
       : releaseNote(infos[i].releases, it.original_language, today,
-        lu ? { vf: lu.vf, vo: sansVf(lu), vfq: !!lu.vfqPossible, vffLe: lu.vffLe, vffVers: !!lu.vffVers, vff: !!(lu.vf && lu.vff && !infos[i].abonnementVf), vffDepuis: lu.vffDepuis, vffVu: lu.vffVu } : { vf: infos[i].plateformeFr, surPlateforme: !!infos[i].plateformeVo }, infos[i].vod);
+        lu ? { vf: lu.vf, vo: sansVf(lu), vfq: !!lu.vfqPossible, vffLe: lu.vffLe, vffVers: !!lu.vffVers, vff: !!(lu.vf && lu.vff && !infos[i].abonnementVf), vffDepuis: lu.vffDepuis, vffVu: lu.vffVu, incruste: !!(lu.vf && lu.incruste) } : { vf: infos[i].plateformeFr, surPlateforme: !!infos[i].plateformeVo }, infos[i].vod);
     // Pas encore regardable : la date affichée par Nuvio (carrousel, « date de sortie
     // complète ») devient la date de dispo plutôt que la sortie en salle.
     const dispo = chezSoi.date;
@@ -1872,7 +1978,7 @@ async function fetchPage(env, ctx, def, kind, page, today, opts) {
         // Sans dates (TMDB muet) : gardé. Une ressortie (Les Diables, 1971) aussi : un vieux film a sa VF, mais il
         // revient au cinéma, sa place est ici.
         if (!info.releases || !filmRecent(info.releases, today)) return true;
-        return !enVfChezSoi(info.releases, it.original_language, today, avecAbonnement(sources.get(info.imdb), info.abonnementVf), info.plateformeFr, info.vod);
+        return !enVfChezSoi(info.releases, it.original_language, today, avecAbonnement(sources.get(info.imdb), info.abonnementVf, it.original_language), info.plateformeFr, info.vod);
       });
     };
     let gardes = await garder(data.results);
@@ -2009,7 +2115,7 @@ async function filmsRegardables(env, released, today, max, lire = lireVf) {
     if (!recent(it)) return true;
     const info = infos.get(it.id);
     if (sansImdb(info, it)) return false;
-    return enVfChezSoi(info.releases, it.original_language, today, avecAbonnement(sources.get(info.imdb), info.abonnementVf), info.plateformeFr, info.vod);
+    return enVfChezSoi(info.releases, it.original_language, today, avecAbonnement(sources.get(info.imdb), info.abonnementVf, it.original_language), info.plateformeFr, info.vod);
   }).slice(0, max);
   return { picked, infos, sources };
 }
@@ -2753,11 +2859,11 @@ async function meta(env, kind, id, cfg, today, ctx, opts = {}) {
   // Sans date numérique américaine : l'estimation d'après son distributeur (table lue seulement dans ce cas). Lues
   // ensemble.
   const [lu, vod] = await Promise.all([
-    recent ? sourcesVf(env, [imdb]).then((m) => avecAbonnement(m.get(imdb), abonnementVf(wp, d.original_language, d.keywords))) : null,
+    recent ? sourcesVf(env, [imdb]).then((m) => avecAbonnement(m.get(imdb), abonnementVf(wp, d.original_language, d.keywords), d.original_language)) : null,
     movie && besoinEstimation(releases) ? estimationsVod().then((table) => estimationDe(table, imdb)) : null,
   ]);
   // En VO seulement (comme pas sorti : seule la VF compte) : d'après les sources seulement (voir releaseNote).
-  const etat = lu ? { vf: lu.vf, vo: sansVf(lu), vfq: !!lu.vfqPossible, vffLe: lu.vffLe, vffVers: !!lu.vffVers, vff: !!(lu.vf && lu.vff && !abonnementVf(wp, d.original_language, d.keywords)), vffDepuis: lu.vffDepuis, vffVu: lu.vffVu } : { vf: movie && vfSurPlateforme(wp, d.original_language, d.keywords), surPlateforme: plateformeFrance(wp) };
+  const etat = lu ? { vf: lu.vf, vo: sansVf(lu), vfq: !!lu.vfqPossible, vffLe: lu.vffLe, vffVers: !!lu.vffVers, vff: !!(lu.vf && lu.vff && !abonnementVf(wp, d.original_language, d.keywords)), vffDepuis: lu.vffDepuis, vffVu: lu.vffVu, incruste: !!(lu.vf && lu.incruste) } : { vf: movie && vfSurPlateforme(wp, d.original_language, d.keywords), surPlateforme: plateformeFrance(wp) };
   const note = (await sansVfListe()).has(imdb) ? "Sans VF"
     : movie ? releaseNote(releases, d.original_language, today, etat, vod) : await noteSerie(env, d, imdb, wp, today);
   // La même date que l'affiche et les rangées : la sortie numérique américaine (dispoChezSoi), ou son estimation.
@@ -3243,7 +3349,7 @@ function json(data, maxAge) {
   });
 }
 
-const RESERVED = new Set(["manifest.json", "catalog", "configure", "collections.json", "accueil.json", "guide", "tv", "trailer", "lien", "meta", "logo.png", "debug", "affiche", "prefetch", "dossier", "hote", "statique", "copie", "lien-fixe", "tendances", "sf", "avis", "rangee", "sans-vf", "saison.json", "seance", "diagnostic", "nouveautes", "cpu", "reserve", "compte-nuvio", "vfq", "vff"]);
+const RESERVED = new Set(["manifest.json", "catalog", "configure", "collections.json", "accueil.json", "guide", "tv", "trailer", "lien", "meta", "logo.png", "debug", "affiche", "prefetch", "dossier", "hote", "statique", "copie", "lien-fixe", "tendances", "sf", "avis", "rangee", "sans-vf", "saison.json", "seance", "diagnostic", "nouveautes", "cpu", "reserve", "compte-nuvio", "vfq", "vff", "tops.json"]);
 
 async function loadCollections() {
   const res = await fetch(`${ASSETS}/collections/collections.json`, { cf: { cacheTtl: 600, cacheEverything: true } });
@@ -3390,6 +3496,8 @@ export default {
   },
   // Tâche planifiée de 4 h UTC (wrangler.toml) : la photo du jour des tendances.
   async scheduled(event, env, ctx) {
+    // Copie Docker (docker/planifie.js) : seulement la lecture des listes Top, sans le reste de la tâche de 4 h.
+    if (event.cron === CRON_TOPS) { ctx.waitUntil(prendreTops(env, event.scheduledTime).catch((e) => console.warn(`tops : ${e && e.message}`))); return; }
     if (event.cron === CRON_SURVEILLANCE) {
       ctx.waitUntil(surveiller(env).catch((e) => console.warn(`surveillance : ${e && e.message}`)));
       // La tournée des films « VFQ possible » aussi en journée, toutes les 3 heures (TOURNEES_JOUR_UTC) : une VFF sortie
@@ -3407,6 +3515,8 @@ export default {
     lancerTourneeVfq(env, ctx);
   },
 };
+
+const CRON_TOPS = "tops";
 
 /** Heures (UTC) des tournées « VFQ possible » de la journée, en plus de celle de 4 h : de 7 h à 22 h à Paris. */
 const TOURNEES_JOUR_UTC = [6, 9, 12, 15, 18, 21];
@@ -3671,6 +3781,9 @@ const app = {
       };
       return json(await tourneeVfq(env, lire), 0);
     }
+    // Les listes Top du jour, lues une fois par jour par les copies sans clé TOP_10_KEY (prendreTops) : les mêmes que
+    // celles des rangées, rien de personnel.
+    if (path === "/tops.json") return json({ tops: await listesPubliees(env) }, 3600);
     // Les films passés en VFF à une tournée, pour le serveur des affiches (avec la clé du relais).
     if (path === "/vff/nouvelles.json") {
       if (!env.RELAIS_KEY || !same(await sha256(request.headers.get("X-Relais-Cle") || ""), await sha256(env.RELAIS_KEY))) return json({ error: "refusé" }, 0);

@@ -1,6 +1,6 @@
 import { test, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
-import worker, { oublierAvis, lireVfPhoto, avecAvisDuJour, tourneeVfq } from "../worker/index.js";
+import worker, { oublierAvis, lireVfPhoto, avecAvisDuJour, tourneeVfq, joursVffCommuns } from "../worker/index.js";
 import { fakeD1 } from "./support/d1.mjs";
 
 let store, appels, env;
@@ -206,6 +206,46 @@ test("vf_gardee_sept_jours_pas_de_vf_trois_heures_puis_un_jour", async () => {
   } finally { horloge.mock.restore(); }
 });
 
+// Une VF (VFF prouvée ou non) ne disparaît pas parce qu'on ne peut pas la relire : passé ses 7 jours, plafond atteint
+// ou débrideur muet, l'ancien avis reste un an (I Want Your Sex, le 27 novembre 2026 : VFF vue par Lumio, avis périmé,
+// plafond pris à minuit, la fiche retombait sur Torrentio, « Dispo vers le 29 nov. », et l'Agenda d'AppTV la rangeait
+// au 29). Un avis qu'on relit pour de bon suit la nouvelle réponse (vf_gardee_sept_jours…).
+test("vf_gardee_quand_on_ne_peut_pas_la_relire", async () => {
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (!u.startsWith("https://sf.test/c/stream/")) return new Response("{}");
+    appels.push(u);
+    return Response.json({ streams: [{ name: "instant / AllDebrid / (1080p)", title: "Film.2026.MULTi.VFF.1080p.WEB" }] });
+  };
+  const e = { ...env, SF_PLAFOND: "100" }, muet = { ...e, STREAMFUSION_URL: "" };
+  const j = 86400000, debut = Date.parse("2026-11-10T10:00:00Z");
+  const horloge = mock.method(Date, "now", () => debut);
+  const lire = async (jours, x = e, video = "movie/tt881") => {
+    horloge.mock.mockImplementation(() => debut + jours * j);
+    return (await sf(video, "cle-relais", x)).json();
+  };
+  try {
+    assert.equal((await lire(0)).vff, true);
+    store.clear(); // le cache du centre de données a expiré : seule la mémoire commune reste
+    const plusTard = await lire(17, muet);
+    assert.equal(plusTard.vf, true, "VFF prouvée gardée sans relecture possible");
+    assert.equal(plusTard.vff, true);
+    // Une VF sans preuve de VFF (tt882 : FRENCH, sans TRUEFRENCH ni VFF) : gardée aussi, sans VFF.
+    globalThis.fetch = async () => Response.json({ streams: [{ name: "instant / AllDebrid / (1080p)", title: "Film.2026.FRENCH.1080p.WEB" }] });
+    assert.equal((await lire(0, e, "movie/tt882")).vf, true);
+    store.clear();
+    const vf = await lire(17, muet, "movie/tt882");
+    assert.equal(vf.vf, true, "VF sans preuve gardée");
+    assert.equal(vf.vff, undefined);
+    // Un an plus tard : plus rien.
+    store.clear();
+    assert.deepEqual(await lire(366, muet), { plafond: true });
+    // Un avis d'un ancien format (lu avec des règles plus lâches) : 7 jours seulement.
+    e.LIENS.avis.set("movie/tt883", { cle: "movie/tt883", avis: JSON.stringify({ vf: true, sources: 3, l: 3 }), t: debut, depuis: null });
+    assert.deepEqual(await lire(8, muet, "movie/tt883"), { plafond: true }, "ancien format : périmé");
+  } finally { horloge.mock.restore(); }
+});
+
 // Lumio a son plafond (LUMIO_PLAFOND, 50 par défaut) : au-delà, StreamFusion, dans le sien. Un plafond atteint est
 // retenu : plus de demande ni d'écriture en base pour rien.
 test("lumio_plafonne_et_plafond_retenu", async () => {
@@ -317,9 +357,14 @@ test("reserve_de_la_photo_liberee_le_matin", async () => {
   });
   // 6 h 30 à Paris (5 h 30 UTC) : la photo n'est peut-être pas finie, la réserve tient.
   await aHeure("2026-11-01T05:30:00Z", async () => assert.deepEqual(await demander("tt904"), { plafond: true }));
-  // 7 h à Paris : le reste est libre, jusqu'au plafond total.
+  // 7 h à Paris : le reste est libre, sauf la part gardée aux films déjà vus sans VF (1 sur 5, jusqu'à 20 h).
   await aHeure("2026-11-01T06:00:00Z", async () => {
-    for (const id of ["tt905", "tt906", "tt907"]) assert.equal((await demander(id)).vf, true);
+    for (const id of ["tt905", "tt906"]) assert.equal((await demander(id)).vf, true);
+    assert.deepEqual(await demander("tt907"), { plafond: true }, "la part des relectures");
+  });
+  // 20 h à Paris : jusqu'au plafond total.
+  await aHeure("2026-11-01T19:00:00Z", async () => {
+    assert.equal((await demander("tt907")).vf, true);
     assert.deepEqual(await demander("tt908"), { plafond: true }, "jamais plus que le total");
   });
   assert.equal(appels.length, 5);
@@ -514,4 +559,57 @@ test("vff_prouvee_par_deux_equipes_ou_un_tracker", async () => {
   assert.equal(lus.get("movie/tt973").vff, true, "deux équipes");
   assert.equal(lus.get("movie/tt974").vf, true);
   assert.equal(lus.get("movie/tt974").vff, undefined, "un WEBRip ne prouve pas la VFF");
+});
+
+// Un film déjà vu sans VF est relu même quand les rangées ont pris le plafond du jour : une part lui est gardée (The
+// Social Reckoning, le 24 novembre 2026 : sorti en VF avant sa date, avis « non » du 20 jamais relu, les rangées
+// prenaient tout chaque jour). Le soir, la part gardée est rendue aux autres.
+test("relecture_des_films_vus_sans_vf_gardee", async () => {
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (!u.startsWith("https://lumio.test/p/stream/")) return new Response("{}");
+    appels.push(u);
+    return Response.json({ streams: [{ name: "[AD⚡️] Lumio", description: "1080p • WEB-DL | 🇫🇷 ✓", url: "https://lumio.test/play/x" }] });
+  };
+  const e = { ...env, LUMIO_URL: "https://lumio.test/p/manifest.json", LUMIO_PLAFOND: "8", STREAMFUSION_URL: "" };
+  const midi = Date.parse("2026-11-24T11:00:00Z");
+  // L'avis « non » d'il y a quatre jours, périmé.
+  store.set("https://avis.cache/5/movie/tt950", JSON.stringify({ avis: { vf: false, sources: 1, l: 4 }, t: midi - 4 * 86400000, depuis: midi - 20 * 86400000 }));
+  const rangee = (ids) => { const m = new Map(ids.map((i) => [i, { vf: false, sources: 1 }])); return avecAvisDuJour(e, m, ids.map((i) => [i, `movie/${i}`])); };
+  await aHeure("2026-11-24T11:00:00Z", async () => {
+    // Des titres jamais lus : 6 sur 8 (2 gardés).
+    await rangee(["tt941", "tt942", "tt943", "tt944", "tt945", "tt946", "tt947", "tt948"]);
+    assert.equal(appels.length, 6, "les titres jamais lus : 6 sur 8");
+    // Le film vu sans VF, demandé ensuite (seul, puis avec d'autres jamais lus) : relu, et passe devant.
+    appels.length = 0;
+    const lus = await rangee(["tt949", "tt950"]);
+    assert.deepEqual(appels, ["https://lumio.test/p/stream/movie/tt950.json"]);
+    assert.equal(lus.get("tt950").vf, true);
+  });
+  // 20 h à Paris : la part gardée qui reste est rendue.
+  await aHeure("2026-11-24T19:00:00Z", async () => {
+    appels.length = 0;
+    await rangee(["tt951", "tt952"]);
+    assert.deepEqual(appels, ["https://lumio.test/p/stream/movie/tt951.json"], "le dernier du jour, pas plus que le total");
+  });
+});
+
+// Street Fighter, le 29 novembre 2026 : VFF vue le 28 par un centre de données, le 29 par un autre ; l'Agenda d'AppTV la
+// mettait au 28 sur le PC et au 29 sur l'iPad. Le plus ancien jour, gardé en commun, l'emporte partout.
+test("jour_d_arrivee_de_la_vff_commun_a_tous_les_centres", async () => {
+  const env = { LIENS: fakeD1() };
+  const ici = { vf: true, vff: true, vffVu: "2026-11-28" };
+  assert.deepEqual([...(await joursVffCommuns(env, [["movie/tt1", ici]]))], []);
+  assert.deepEqual(env.LIENS.jours.get("movie/tt1"), { cle: "movie/tt1", vu: "2026-11-28", depuis: null });
+  // l'autre centre l'a vue un jour plus tard : il prend le 28
+  const ailleurs = { vf: true, vff: true, vffVu: "2026-11-29", vffDepuis: "2026-11-29" };
+  assert.deepEqual([...(await joursVffCommuns(env, [["movie/tt1", ailleurs]]))], ["movie/tt1"]);
+  assert.equal(ailleurs.vffVu, "2026-11-28");
+  // son « depuis » (VF d'avant sans VFF) reste : la base n'en avait pas, elle le prend
+  assert.equal(ailleurs.vffDepuis, "2026-11-29");
+  assert.deepEqual(env.LIENS.jours.get("movie/tt1"), { cle: "movie/tt1", vu: "2026-11-28", depuis: "2026-11-29" });
+  // déjà d'accord : rien à écrire
+  const n = env.LIENS.ecritures.length;
+  await joursVffCommuns(env, [["movie/tt1", { vf: true, vff: true, vffVu: "2026-11-28", vffDepuis: "2026-11-29" }]]);
+  assert.equal(env.LIENS.ecritures.length, n);
 });

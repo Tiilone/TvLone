@@ -728,6 +728,8 @@ const PERSON_MAX = 15;    // films de la personne en tête, puis les titres qui 
 const FAMOUS = 300;       // un titre exact avec autant de votes l'emporte sur un studio (ou une personne peu connue)
 const STRONG_VOTES = 100; // titre qui correspond à la requête gardé devant les titres d'un genre ou de plusieurs personnes
 const HEAD_MAX = 15;
+const HOT_POP = 20;       // popularité d'un titre exact très en vue du moment, même avec peu de votes…
+const HOT_RATIO = 5;      // …et au moins autant de fois celle de la personne du même nom
 
 /**
  * Un titre montrable : une affiche, et des votes, ou bien pas encore sorti mais dont on parle un peu (« The Beekeeper 2 »,
@@ -962,7 +964,11 @@ export async function smartSearch(query, page, search, kind, api, opts = {}) {
     if (person) {
       const credits = await api(`/person/${person.id}/${kind === "series" ? "tv" : "movie"}_credits`);
       const films = dedupe(usable(filmography(person, credits, kind))).slice(0, PERSON_MAX);
-      const avant = titres < Math.max(FAMOUS, 0.1 * renom(person)) ? []
+      // Un titre exact tout juste sorti, encore peu voté mais dont tout le monde parle (« Madden », 2026 : 62 votes,
+      // popularité 68, contre 2,6 pour Richard Madden) reste en tête, la filmographie derrière.
+      const chaud = pool.filter((it) => isExact(main, it) && (it.popularity || 0) >= HOT_POP
+        && (it.popularity || 0) >= HOT_RATIO * (person.popularity || 0)).sort(byPop);
+      const avant = titres < Math.max(FAMOUS, 0.1 * renom(person)) ? chaud
         : pool.filter((it) => isExact(main, it)).sort((a, b) => fame(b) - fame(a));
       if (films.length) { head = dedupe([...avant, ...films]); headKind = `${avant.length ? "titre puis " : ""}personne ${person.name}`; personId = person.id; }
     }
@@ -1020,12 +1026,16 @@ const OBSCUR_FR_VOTES = 10;
 /** Pas encore sorti (ou sorti dans l'année) : gardé si on en parle un peu (« Avatar 4 », popularité 2,7). */
 const OBSCUR_NEUF_POPULARITE = 2;
 const AN_MS = 365 * 24 * 3600 * 1000;
+/** Un titre sorti ces trois dernières années, déjà un peu noté, reste (« Pitfall », 2025, derrière celui de 1962). */
+const OBSCUR_RECENT_MS = 3 * AN_MS;
+const OBSCUR_RECENT_VOTES = 3;
 
 /**
  * Les résultats d'une recherche sans les titres obscurs, quand un titre connu porte le nom cherché (« avatar » : plus
  * le film espagnol de 2006, 60 votes, à côté de celui de 2009). Sans titre connu de ce nom, rien ne change : « ichigo »
  * garde Ichigo 100% (17 votes), c'est peut-être lui qu'on cherche ; « avatar 2006 » aussi. Gardés : au moins
  * OBSCUR_MIN_VOTES votes, un titre français un peu noté, un titre sorti depuis moins d'un an ou à venir dont on parle,
+ * un titre des trois dernières années déjà un peu noté,
  * un titre sans nombre de votes connu. Une recherche ne se vide jamais à cause de ce tri.
  */
 export function sansObscurs(results, query, today) {
@@ -1038,7 +1048,9 @@ export function sansObscurs(results, query, today) {
     const date = it.release_date || it.first_air_date || "";
     if (it.original_language === "fr" && votes >= OBSCUR_FR_VOTES) return true;
     const sortie = Date.parse(date);
-    return !!date && sortie > maintenant - AN_MS && (it.popularity || 0) >= OBSCUR_NEUF_POPULARITE;
+    if (!date) return false;
+    if (sortie > maintenant - AN_MS && (it.popularity || 0) >= OBSCUR_NEUF_POPULARITE) return true;
+    return sortie > maintenant - OBSCUR_RECENT_MS && votes >= OBSCUR_RECENT_VOTES;
   };
   const gardes = results.filter(garde);
   return gardes.length ? gardes : results;

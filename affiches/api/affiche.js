@@ -12,7 +12,7 @@
 import { titleFacts } from "../lib/tmdb.js";
 import { lireNoteImdb } from "../lib/notes.js";
 import { lireRang, secondesAvantBascule, ADDON_URL } from "../lib/tendances.js";
-import { qualityOf, avisDuJour, qualiteDeQ, avecAvisDoute, vffProuvee } from "../lib/qualite.js";
+import { qualityOf, avisDuJour, qualiteDeQ, avecAvisDoute, vffProuvee, vfDuFrancais } from "../lib/qualite.js";
 import { posterContent, contentKey } from "../lib/contenu.js";
 import { etatSortie, sourcesUtiles, dispoChezSoi, estimationDe, besoinEstimation, LIBELLES_FIN } from "../lib/statut.js";
 import { lireEstimations } from "../lib/estimations.js";
@@ -24,6 +24,7 @@ import { filmsDeLaSaga, rangSaga } from "../lib/saga.js";
 import { lireSaison, habillageDe, saisonDu, secondesAvantChangementSaison } from "../lib/saison.js";
 import { draw, imageUrls } from "../lib/dessin.js";
 import { choisirSansTexte } from "../lib/texte.js";
+import { fondVideo } from "../lib/fondVideo.js";
 import { jourParis, secondesAvantMinuitParis, secondesAvantJourParis } from "../lib/jour.js";
 import { disjoncteurDe } from "../lib/disjoncteur.js";
 import { creerBudget } from "../lib/budget.js";
@@ -312,6 +313,13 @@ export function makeHandler({ fetchImpl = fetch, env = process.env } = {}) {
           imageIncertaine = imageIncertaine || secours.incertain;
         }
       }
+      // Paysage sans aucune image de fond chez TMDB : une image de sa bande-annonce (lib/fondVideo.js) ; sinon
+      // l'affiche floutée (lib/contenu.js).
+      if (shape === "landscape" && !facts.backdrop && !facts.textlessBackdrop) {
+        const { url, incertain } = await chrono.mesure("video", fondVideo(env, type, facts.tmdbId, fetchImpl));
+        if (url) facts = { ...facts, backdrop: url, textlessBackdrop: url };
+        imageIncertaine = imageIncertaine || incertain;
+      }
       // Les images ne dépendent que du titre : on les demande tout de suite (sauf pour une revérification
       // par ETag, qui finit presque toujours en 304 sans rien dessiner).
       const brouillon = posterContent(facts, {}, shape, reglages, aujourdhui);
@@ -334,8 +342,12 @@ export function makeHandler({ fetchImpl = fetch, env = process.env } = {}) {
           : avisJour ? avecAvisVf(qualiteTorrentio, avisJour.vf, avisJour.vf ? qualiteDeQ(avisJour.qualite) : SANS_QUALITE)
             : avecAvisVf(qualiteTorrentio, photoLue.vf, photoLue.qualite);
       if (!(avisJour && avisJour.vff)) quality = avecAvisDoute(quality);
+      // Film en français : une vraie sortie dans les sources suffit, sa VO est la VF (vfDuFrancais).
+      if (type === "movie" && facts.originalLanguage === "fr" && qualiteTorrentio && qualiteTorrentio.sources > 0) quality = vfDuFrancais({ ...quality, ...(qualiteTorrentio.incruste ? { incruste: true } : {}) });
       // Récent sans VF d'après l'avis du jour : « revoir », le serveur la redessine quelques heures plus tard.
-      const aRevoir = !!avisJour && avisJour.vf === false;
+      // Aussi sans avis du tout (plafond du jour, addon muet) : l'avis peut arriver dans l'heure par les rangées (Raison et
+      // Sentiments, le 27 novembre 2026 : « Au cinéma » sur l'affiche, « VFQ possible » sur la fiche, d'après Lumio).
+      const aRevoir = (!!avisJour && avisJour.vf === false) || (!!videoAvis && !avisJour);
       const saga = sagaVoulue ? rangSaga(filmsSaga, facts.tmdbId, aujourdhui) : null;
       // Une donnée qui manque pour une panne passagère (fichier IMDb pas lu : note TMDB en attendant ; photo des
       // tendances illisible : pas de N° ; image sans texte pas vérifiée) : cache court, pour l'avoir ensuite.
