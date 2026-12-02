@@ -465,3 +465,63 @@ test("un_film_a_venir_dont_on_parle_est_trouve", async () => {
   // à venir mais dont personne ne parle : toujours écarté
   assert.ok(!names.includes("Beekeeper inconnu"), names.join(", "));
 });
+
+// « l'homme a la hotte » (le 2 décembre 2026) : « homme » la faisait passer pour une description, le film tapé par son
+// nom, trop neuf pour avoir 300 votes, était remplacé par les propositions de Gemini.
+test("addon_titre_neuf_pris_pour_une_description", async () => {
+  oublierInfos();
+  const store = new Map(), urls = [];
+  globalThis.caches = { default: {
+    match: async (req) => (store.has(req.url) ? new Response(store.get(req.url)) : undefined),
+    put: async (req, res) => { store.set(req.url, await res.text()); },
+  } };
+  const HOTTE = film(1000, "L'Homme à la Hotte", 2026, 19, { popularity: 16.6 });
+  globalThis.fetch = async (url) => {
+    const u = new URL(String(url));
+    urls.push(u);
+    if (u.pathname === "/3/search/movie") return new Response(JSON.stringify({ results: norm(u.searchParams.get("query")).includes("hotte") ? [HOTTE] : [], total_pages: 1 }));
+    const m = /^\/3\/movie\/(\d+)$/.exec(u.pathname);
+    if (m) return new Response(JSON.stringify({ id: Number(m[1]), imdb_id: `tt${m[1]}` }));
+    return new Response(JSON.stringify({ results: [] }));
+  };
+  const cfg = Buffer.from(JSON.stringify({ k: "AIzaSyCleDeTest0123456789abcdefghijkl" })).toString("base64url");
+  const res = await worker.fetch(new Request(`https://x/${cfg}/catalog/movie/recherche-films/search=${encodeURIComponent("l'homme a la hotte")}.json`),
+    { TMDB_API_KEY: "tmdb" }, { waitUntil: () => {} });
+  assert.deepEqual((await res.json()).metas.map((m) => m.name), ["L'Homme à la Hotte"]);
+});
+
+// Le titre tapé en entier passe devant : « dans l'ombre » donnait « Dans l'ombre des Tudors » d'abord, « un homme en
+// fuite » (peu connu, pris pour une description) disparaissait derrière les propositions de Gemini.
+const chercheAvecGemini = async (q, resultats) => {
+  oublierInfos();
+  const store = new Map();
+  globalThis.caches = { default: {
+    match: async (req) => (store.has(req.url) ? new Response(store.get(req.url)) : undefined),
+    put: async (req, res) => { store.set(req.url, await res.text()); },
+  } };
+  const FUGITIF = film(5503, "Le Fugitif", 1993, 5000);
+  globalThis.fetch = async (url) => {
+    const u = new URL(String(url));
+    if (u.hostname.includes("generativelanguage")) return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ titles: [
+      { title: "Le Fugitif", title_fr: "Le Fugitif", title_en: "The Fugitive", year: 1993, type: "film", saga: false }] }) }] } }] }));
+    if (u.pathname === "/3/search/movie") {
+      const s = norm(u.searchParams.get("query"));
+      return new Response(JSON.stringify({ results: s.includes("fugitif") || s.includes("fugitive") ? [FUGITIF] : s === norm(q) ? resultats : [], total_pages: 1 }));
+    }
+    const m = /^\/3\/movie\/(\d+)$/.exec(u.pathname);
+    if (m) return new Response(JSON.stringify({ id: Number(m[1]), imdb_id: `tt${m[1]}` }));
+    return new Response(JSON.stringify({ results: [] }));
+  };
+  const cfg = Buffer.from(JSON.stringify({ k: "AIzaSyCleDeTest0123456789abcdefghijkl" })).toString("base64url");
+  const res = await worker.fetch(new Request(`https://x/${cfg}/catalog/movie/recherche-films/search=${encodeURIComponent(q)}.json`),
+    { TMDB_API_KEY: "tmdb" }, { waitUntil: () => {} });
+  return (await res.json()).metas.map((m) => m.name);
+};
+test("addon_titre_peu_connu_pris_pour_une_description_garde_en_tete", async () => {
+  const noms = await chercheAvecGemini("un homme en fuite", [film(2000, "Un homme en fuite", 2024, 40, { popularity: 1 })]);
+  assert.deepEqual(noms.slice(0, 2), ["Un homme en fuite", "Le Fugitif"]);
+});
+test("addon_titre_identique_devant_un_titre_plus_connu", async () => {
+  const noms = await chercheAvecGemini("les barbares", [film(2001, "Les Noces barbares", 1987, 900), film(2002, "Les Barbares", 2024, 120, { popularity: 3 })]);
+  assert.equal(noms[0], "Les Barbares");
+});

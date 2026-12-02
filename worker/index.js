@@ -77,7 +77,7 @@ import { routeCpu } from "./cpu.js";
 import { routeReserve, nettoyerReserve } from "./reserve.js";
 import { looksDescriptive, aiTitles, aiMiss, resolveTitles, aiRecap, aiProfile, aiProfiles, aiRenewal, aiEnv, AI_WAIT_MS } from "./ai.js";
 
-const VERSION = "5.66.1";
+const VERSION = "5.68.3";
 // Format des réponses gardées dans le cache Cloudflare (pages de rangées, fiches) : à augmenter seulement quand
 // ce qu'elles contiennent change (champ ajouté, règle d'affichage…). Avec VERSION dans les clés, chaque mise à jour
 // vidait tous les caches d'un coup : pic d'appels TMDB et Gemini. Les réponses de Gemini ont leurs propres clés (ai.js).
@@ -875,7 +875,25 @@ async function sourcesVf(env, imdbs, lire = lireVf) {
   // tor : les sources de Torrentio elles-mêmes, gardées sous les avis (un « aucun résultat » de Lumio en compte une)
   if (lire === lireVf) for (const [k, x] of lus) if (x && x.sources > 0) lus.set(k, { ...x, tor: x.sources });
   const vus = await avecAvisPhoto(env, "movie", new Map(ids.map((i) => [i, lus.get("movie/" + i)]).filter(([, x]) => x)), lire);
-  return lire === lireVf ? avecAvisDuJour(env, vus, ids.map((i) => [i, "movie/" + i])) : vus;
+  if (lire !== lireVf) return vus;
+  const avecJour = await avecAvisDuJour(env, vus, ids.map((i) => [i, "movie/" + i]));
+  await jourDeLaVffSure(env, avecJour);
+  return avecJour;
+}
+
+/**
+ * Une VFF que Torrentio prouve lui-même (vff) ne passe jamais par l'avis du jour (avecAvisDuJour la saute) : elle n'avait
+ * donc aucun jour d'arrivée, et AppTV la rangeait au premier jour où il la lisait (Englouti : sortie le 30 novembre au
+ * soir, rangée au 1er décembre). Chacune a maintenant son jour dans vff_jours (le plus ancien vu, le même partout),
+ * écrit une seule fois : lus : Map imdb → lu, complétée de vffVu sur place.
+ */
+async function jourDeLaVffSure(env, lus) {
+  const sans = [...lus].filter(([, lu]) => lu && lu.vf && lu.vff && !lu.vffVu);
+  if (!sans.length) return;
+  const jour = parisToday();
+  const avis = sans.map(([imdb, lu]) => [imdb, { vffVu: jour }]);
+  await joursVffCommuns(env, avis.map(([imdb, a]) => ["movie/" + imdb, a]));
+  for (const [i, [imdb, lu]] of sans.entries()) if (avis[i][1].vffVu) lus.set(imdb, { ...lu, vffVu: avis[i][1].vffVu });
 }
 
 /**
@@ -1074,7 +1092,7 @@ const AVIS_FORMAT = 4;
 /** L'avis sans son format (l), gardé seulement dans la mémoire. */
 const sansFormat = ({ l, ...a }) => a;
 const AVIS_VF_SECOURS_MS = 365 * 86400000;   // un avis « VF », en secours quand on ne peut pas le relire (avisDuJour)
-const AVIS_OUI_MS = 7 * 86400000, AVIS_NON_MS = 3 * 3600000, AVIS_NON_VIEUX_MS = 86400000, AVIS_NON_RECENT_MS = 7 * 86400000;
+const AVIS_OUI_MS = 7 * 86400000, AVIS_NON_MS = 3 * 3600000, AVIS_NON_VIEUX_MS = 6 * 3600000, AVIS_NON_RECENT_MS = 7 * 86400000;
 // /5/ : vidée le 2026-11-04 avec la lecture des drapeaux et de l'année des fichiers de Lumio (The Mongoose, The Isolate
 // Thief : VF à tort) ; la mémoire commune reste.
 const avisCache = (cle) => new Request(`https://avis.cache/5/${cle}`);
@@ -1087,7 +1105,13 @@ function avisFrais(d, now) {
   return now - d.t < (now - (d.depuis || d.t) < AVIS_NON_RECENT_MS ? AVIS_NON_MS : AVIS_NON_VIEUX_MS);
 }
 const garderAvisIci = (cle, d) => caches.default.put(avisCache(cle),
-  new Response(JSON.stringify(d), { headers: { "Cache-Control": `public, max-age=${AVIS_OUI_MS / 1000}` } })).catch(() => {});
+  new Response(JSON.stringify(d), { headers: { "Cache-Control": `public, max-age=${AVIS_ICI_S}` } })).catch(() => {});
+// La copie d'ici ne vit qu'une heure, puis la mémoire commune (D1) est relue : tous les centres de données, donc tous
+// les appareils, ont le même avis et les mêmes dates dans l'Agenda (le 30 novembre 2026, une copie de 7 jours par
+// centre de données donnait des jours différents selon l'appareil). Un « pas de VF » vu depuis plus de 7 jours est
+// relu toutes les 6 heures, pas une fois par jour : Englouti, VFF sortie le 30 novembre, la veille de sa date
+// française, restait « Dispo le 1 déc. » au lieu de « en avance ».
+const AVIS_ICI_S = 3600;
 
 let avisPret = null;
 const preparerAvis = (env) => (avisPret = avisPret || env.LIENS.prepare("CREATE TABLE IF NOT EXISTS avis_vf (cle TEXT PRIMARY KEY, avis TEXT NOT NULL, t INTEGER NOT NULL, depuis INTEGER)").run()
@@ -1173,7 +1197,8 @@ async function garderAvis(env, neufs) {
 async function avisDuJour(env, cles, origine = "affiches", opts = {}) {
   const now = Date.now(), avis = new Map(), vieux = new Map();
   const manque = [];
-  const bon = (d) => avisFrais(d, now) && !(opts.relire && d.avis.vf && !d.avis.vff);
+  // opts.forcer : tout ce qui n'est pas une VFF est relu (tournée de la veille, tourneeVeille).
+  const bon = (d) => avisFrais(d, now) && !(opts.relire && d.avis.vf && !d.avis.vff) && !(opts.forcer && !d.avis.vff);
   // toutes les clés lues en même temps, puis traitées dans l'ordre (même résultat, sans 18 attentes à la suite)
   const enCache = await Promise.all(cles.map((cle) => caches.default.match(avisCache(cle))
     .then((hit) => (hit ? hit.json().catch(() => null) : null)).catch(() => null)));
@@ -1212,7 +1237,7 @@ async function avisDuJour(env, cles, origine = "affiches", opts = {}) {
   const aLire = [...aRelire, ...jamaisLus].slice(0, SF_MAX);
   // La part gardée ne vaut que pour les rangées, fiches et affiches : ni la photo du jour (sa propre part), ni la tournée
   // de nuit (son propre plafond, et elle relit des avis « VF »).
-  const garde = origine === "photo" || opts.relire ? 0 : GARDE_RELECTURES;
+  const garde = origine === "photo" || opts.relire || opts.forcer ? 0 : GARDE_RELECTURES;
   const prise = async (source, liste) => {
     const rel = liste.filter(dejaNon), neufsLus = liste.filter((c) => !dejaNon(c));
     const a = await reserver(env, source, rel.length, origine);
@@ -1255,7 +1280,8 @@ async function avisDuJour(env, cles, origine = "affiches", opts = {}) {
     const { vff, vffDepuis, vffVu, ...sans } = sansFormat(d.avis);
     avis.set(cle, d.avis.l === AVIS_FORMAT ? sansFormat(d.avis) : sans);
   }
-  return { avis, plafond: reste.length > nSf && cles.some((c) => !avis.has(c)) };
+  // trace : ce qui a été lu, pour les tournées (à lire dans leur réponse)
+  return { avis, plafond: reste.length > nSf && cles.some((c) => !avis.has(c)), trace: { erreurPlafond, lumioUrl: !!env.LUMIO_URL, aLire: aLire.length, lumio: choisisLumio.length, sf: nSf, lus: Object.fromEntries(lus) } };
 }
 
 /**
@@ -1353,15 +1379,17 @@ const reservePhotoTenue = () => Number(HEURE_PARIS.format(new Date(Date.now())))
 // des plafonds des rangées et des affiches.
 // vfq : les tournées des films « VFQ possible » (tourneeVfq, la nuit et toutes les 3 h le jour), à part elles aussi.
 const PLAFONDS = { sf: ["SF_PLAFOND", 300, "", 0.4], lumio: ["LUMIO_PLAFOND", 50, "lumio:", 0.6], sansvf: ["SANSVF_PLAFOND", 15, "sansvf:", 0],
-  vfq: ["VFQ_PLAFOND", 40, "vfq:", 0] };
+  vfq: ["VFQ_PLAFOND", 40, "vfq:", 0], veille: ["VEILLE_PLAFOND", 80, "veille:", 0] };
 const plafondsAtteints = new Set();
 const plafondCache = (cle) => new Request(`https://avis.cache/plafond/${cle}`);
 const GARDE_RELECTURES = 0.25;   // part de chaque plafond du jour gardée aux titres déjà vus sans VF (avisDuJour)
 const GARDE_JUSQUA = 20;          // jusqu'à 20 h à Paris ; ensuite, tout le reste du jour à qui le demande
 const reserveRelecturesTenue = () => Number(HEURE_PARIS.format(new Date(Date.now()))) < GARDE_JUSQUA;
 let budgetPret = null;
+let erreurPlafond = null;   // la dernière erreur du compteur (trace des tournées)
 async function reserver(env, source, n, origine = "affiches", garde = 0) {
   if (!env.LIENS || !(n > 0)) return 0;
+  if (!PLAFONDS[source]) { erreurPlafond = `plafond inconnu : ${source}`; return 0; }
   const [variable, defaut, prefixe, partPhoto] = PLAFONDS[source];
   const total = Number(env[variable]) > 0 ? Number(env[variable]) : defaut;
   const base = origine === "photo" || !reservePhotoTenue() ? total : total - Math.floor(total * partPhoto);
@@ -1369,7 +1397,7 @@ async function reserver(env, source, n, origine = "affiches", garde = 0) {
   // sur ce qui reste après la photo, et rendue le soir (GARDE_JUSQUA) pour ne rien perdre de la journée.
   const plafond = garde && reserveRelecturesTenue() ? base - Math.floor(base * garde) : base;
   const jour = prefixe + parisToday(), atteint = `${jour}/${plafond}`;
-  if (plafondsAtteints.has(atteint)) return 0;
+  if (plafondsAtteints.has(atteint)) { erreurPlafond = `${atteint} déjà atteint ici`; return 0; }
   if (await caches.default.match(plafondCache(atteint)).catch(() => null)) { plafondsAtteints.add(atteint); return 0; }
   let accorde = 0;
   try {
@@ -1385,7 +1413,10 @@ async function reserver(env, source, n, origine = "affiches", garde = 0) {
       const libre = Math.min(voulu, plafond - ((r && r.n) || 0));
       if (libre > 0 && await prendre(libre)) accorde = libre;
     }
-  } catch (e) { console.warn(`plafond ${source} : ${e && e.message}`); return 0; }
+  } catch (e) { console.warn(`plafond ${source} : ${e && e.message}`); erreurPlafond = `${source} : ${e && e.message}`;
+    // La tournée de la veille lit quand même quelques titres si D1 refuse d'écrire (quota du jour dépassé, le 30 novembre
+    // 2026) : 5 au plus par passage, une fois par heure, bien en dessous de la limite de magnets d'AllDebrid.
+    return source === "veille" && /row write limit/i.test(String(e && e.message)) ? Math.min(n, 5) : 0; }
   const compter = (ligne, k) => env.LIENS.prepare("INSERT INTO sf_budget (j, n) VALUES (?1, ?2) ON CONFLICT(j) DO UPDATE SET n = n + ?2")
     .bind(`${jour}:${ligne}`, k).run().catch((e) => console.warn(`compte ${source} : ${e && e.message}`));
   if (accorde) await compter(origine, accorde);
@@ -1444,21 +1475,37 @@ export async function lireVfPhoto(env, cles) {
  * (le serveur qui la sert). { vus, relus, vff : [clés] }.
  */
 export async function tourneeVfq(env, lire) {
+  return tourneeBientot(env, lire, (m) => /^📅 VFQ possible/u.test(m.description || ""), { budget: "vfq", relire: true });
+}
+/**
+ * Les films de « Bientôt dispo » qui sortent demain en France (« 📅 Dispo le 1 déc. ») : relus toutes les heures, même
+ * avec un « pas de VF » encore frais. La VFF arrive souvent la veille : Englouti, VFF sortie le 30 novembre 2026,
+ * la veille de sa date française, restait « Dispo le 1 déc. » au lieu de « en avance ». Plafond à part (veille).
+ * Aussi ceux sortis aujourd'hui ou hier encore « Aucune date » : L'Homme à la Hotte, le 2 décembre 2026, vu sans VF à
+ * 5 h, plafonds des rangées pris à midi, jamais relu alors que la VFF était là.
+ */
+export async function tourneeVeille(env, lire) {
+  const demain = `📅 Dispo le ${shortDate(addDays(parisToday(), 1))}`;
+  const aujourdhui = parisToday(), hier = addDays(aujourdhui, -1);
+  const sortiSansVf = (m) => /^📅 Aucune date/u.test(m.description || "") && [aujourdhui, hier].includes(String(m.released || "").slice(0, 10));
+  return tourneeBientot(env, lire, (m) => (m.description || "").startsWith(demain) || sortiSansVf(m), { budget: "veille", forcer: true });
+}
+async function tourneeBientot(env, lire, garder, opts) {
   const cles = [];
   for (const skip of [0, 20, 40]) {
     let metas = [];
     try { metas = ((await lire(`/catalog/movie/accueil-vod-bientot${skip ? `/skip=${skip}` : ""}.json`)) || {}).metas || []; } catch (e) { break; }
     for (const m of metas) {
-      if (/^tt\d{1,10}$/.test(m.id || "") && /^📅 VFQ possible/u.test(m.description || "")) cles.push(`movie/${m.id}`);
+      if (/^tt\d{1,10}$/.test(m.id || "") && garder(m)) cles.push(`movie/${m.id}`);
     }
     if (metas.length < 20) break;
   }
   const uniques = [...new Set(cles)].slice(0, SF_MAX);
   if (!uniques.length) return { vus: 0, relus: 0, vff: [] };
-  const { avis } = await avisDuJour(env, uniques, "vfq", { budget: "vfq", relire: true });
+  const { avis, trace } = await avisDuJour(env, uniques, opts.budget, opts);
   const vff = uniques.filter((c) => avis.get(c) && avis.get(c).vff);
   await noterNouvellesVff(env, vff).catch((e) => console.warn(`nouvelles VFF : ${e && e.message}`));
-  return { vus: uniques.length, relus: avis.size, vff };
+  return { vus: uniques.length, relus: avis.size, vff, trace };
 }
 
 /**
@@ -2422,11 +2469,28 @@ function searchWords() {
 }
 
 /**
+ * La recherche (chercher), le titre tapé en entier devant : « dans l'ombre » donnait « Dans l'ombre des Tudors »
+ * d'abord, et un titre peu connu pris pour une description (« un homme en fuite ») disparaissait derrière les
+ * propositions de Gemini. Identique en entier, article compris, à partir de deux mots (« nolan » garde ses films) ;
+ * pas pour un genre ni pour une personne reconnue.
+ */
+async function runSearch(env, type, query, page, opts, trace) {
+  const vus = { titres: [], stats: {} };
+  const trouves = await chercher(env, type, query, page, opts, trace, vus);
+  const q = norm(capQuery(query));
+  if (page !== 1 || q.split(" ").length < 2 || vus.stats.personne || genreQuery(query, type)) return trouves;
+  const identiques = vus.titres.filter((it) => it.poster_path && (it.vote_count > 0 || it.popularity >= 2)
+    && [it.title, it.name, it.original_title, it.original_name].some((t) => t && norm(t) === q));
+  const seen = new Set();
+  return [...identiques, ...trouves].filter((it) => !seen.has(it.id) && seen.add(it.id));
+}
+
+/**
  * Recherche tolérante (sigles, fautes, année, suites, personnes, studios) : voir search.js.
  * Avec GEMINI_API_KEY, l'IA prend le relais pour les descriptions (« le film où… ») et les
  * requêtes que la recherche classique ne reconnaît pas : voir ai.js.
  */
-async function runSearch(env, type, query, page, opts, trace) {
+async function chercher(env, type, query, page, opts, trace, vus) {
   // Une requête très longue est coupée (100 caractères) : pour TMDB, Gemini et la correction des fautes.
   query = capQuery(query);
   const endpoint = `/search/${type === "series" ? "tv" : "movie"}`;
@@ -2455,13 +2519,18 @@ async function runSearch(env, type, query, page, opts, trace) {
   let classic = [];
   if (descriptive) {
     const quick = await search(query, 1);
-    if ((quick.results || []).some((it) => isExact(query, it) && it.vote_count >= 300)) {
+    vus.titres.push(...(quick.results || []));
+    // Ou un titre tout neuf, encore peu noté mais dont on parle : « l'homme a la hotte » (le 2 décembre 2026, 19 votes),
+    // pris pour une description à cause d'« homme », était remplacé par les propositions de Gemini.
+    if ((quick.results || []).some((it) => isExact(query, it) && (it.vote_count >= 300 || it.popularity >= 5))) {
       if (trace) trace.ai = { descriptive, why: null, titreConnu: true };
       return classicSearch();
     }
   } else {
     classic = await classicSearch();
+    vus.titres.push(...classic);
   }
+  vus.stats = stats;
   // Titre connu, personne, saga ou studio : la recherche classique suffit, sans attendre Gemini
   // (s'il est déjà parti, il finit en arrière-plan et remplit son cache).
   const strong = stats.strong || new Set();
@@ -3504,6 +3573,8 @@ export default {
       // l'après-midi (L'Odyssée, le 13 novembre 2026, vers 18 h) n'attend plus la nuit.
       const t = new Date(event.scheduledTime || Date.now());
       if (t.getUTCMinutes() < 5 && TOURNEES_JOUR_UTC.includes(t.getUTCHours())) lancerTourneeVfq(env, ctx);
+      // Toutes les heures, à la demie : les films qui sortent demain (tourneeVeille).
+      if (t.getUTCMinutes() >= 30 && t.getUTCMinutes() < 35) lancerTourneeVfq(env, ctx, true);
       return;
     }
     // Une demande à soi-même par photo (liaison SELF : chacune son budget de 50 appels sortants), sinon ici.
@@ -3521,9 +3592,9 @@ const CRON_TOPS = "tops";
 /** Heures (UTC) des tournées « VFQ possible » de la journée, en plus de celle de 4 h : de 7 h à 22 h à Paris. */
 const TOURNEES_JOUR_UTC = [6, 9, 12, 15, 18, 21];
 /** Les films « VFQ possible » : une VFF sortie depuis (tourneeVfq). Par SELF : son propre budget d'appels. */
-function lancerTourneeVfq(env, ctx) {
+function lancerTourneeVfq(env, ctx, veille = false) {
   if (!env.SELF) return;
-  ctx.waitUntil(triCle(env).then((cle) => env.SELF.fetch(new Request("https://self/vfq/tournee", { method: "POST", headers: { "x-tri": cle } })))
+  ctx.waitUntil(triCle(env).then((cle) => env.SELF.fetch(new Request(`https://self/vfq/tournee${veille ? "?veille=1" : ""}`, { method: "POST", headers: { "x-tri": cle } })))
     .catch((e) => console.warn(`tournée VFQ : ${e && e.message}`)));
 }
 
@@ -3779,7 +3850,7 @@ const app = {
         const res = ACTIF ? await fetch(SERVEUR_ADDON + p) : await app.fetch(new Request(url.origin + p), env, ctx);
         return res.ok ? res.json() : null;
       };
-      return json(await tourneeVfq(env, lire), 0);
+      return json(await (url.searchParams.get("veille") ? tourneeVeille : tourneeVfq)(env, lire), 0);
     }
     // Les listes Top du jour, lues une fois par jour par les copies sans clé TOP_10_KEY (prendreTops) : les mêmes que
     // celles des rangées, rien de personnel.
